@@ -21,3 +21,4 @@ var/secrets.json
 *.spec
 *.zip
 *.patch
+*.sqlite*

@@ -1,25 +1,34 @@
 {% extends "base.html" %}
+{% from "macros.html" import pagination %}
 {% block content %}
 <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:18px;flex-wrap:wrap;gap:10px;">
   <div>
     <h1 style="margin-bottom:2px;">Panel Partner / Administración</h1>
-    <p style="margin:0;color:var(--muted);">Crea películas, edita metadatos, enlaza tráilers de YouTube y sube archivos .torrent o subtítulos.</p>
+    <p style="margin:0;color:var(--muted);">Crea películas y series, edita metadatos, plataformas «Dónde ver», fuentes y subtítulos.</p>
   </div>
-  <a class="btn" href="/partner/movie/new">+ Nueva Película</a>
+  <div style="display:flex;gap:8px;flex-wrap:wrap;">
+    <a class="btn" href="/partner/movie/new">+ Nueva película</a>
+    <a class="btn btn-secondary" href="/partner/movie/new?type=series">+ Nueva serie</a>
+  </div>
 </div>
+<form class="search-inline" method="get" action="/partner" style="margin-bottom:14px;">
+  <input type="text" name="pq" value="{{ pq }}" placeholder="Buscar en tus títulos por nombre" aria-label="Buscar título">
+  <button class="btn btn-secondary" type="submit">Buscar</button>
+</form>
 <div class="panel">
   {% if movies %}
     <table>
-      <thead><tr><th>ID</th><th>Título</th><th>Año</th><th>Estado</th><th>Acciones</th></tr></thead>
+      <thead><tr><th>ID</th><th>Título</th><th>Tipo</th><th>Año</th><th>Estado</th><th>Acciones</th></tr></thead>
       <tbody>
         {% for m in movies %}
           <tr>
             <td>#{{ m.id }}</td>
             <td><a href="/movie/{{ m.slug }}" style="font-weight:700;">{{ m.title }}</a></td>
+            <td>{{ 'Serie' if m.media_type.value == 'series' else 'Película' }}</td>
             <td>{{ m.release_year or '—' }}</td>
             <td><span class="badge">{{ 'Publicada' if getattr(m, 'is_published', True) else 'Borrador' }}</span></td>
             <td style="display:flex;gap:8px;">
-              <a class="btn btn-secondary" href="/partner/movie/{{ m.id }}" style="padding:4px 10px;font-size:0.82rem;">Editar / Torrents / Subs</a>
+              <a class="btn btn-secondary" href="/partner/movie/{{ m.id }}" style="padding:4px 10px;font-size:0.82rem;">Editar</a>
               <a class="btn btn-secondary" href="/movie/{{ m.slug }}" style="padding:4px 10px;font-size:0.82rem;">Ver ficha</a>
             </td>
           </tr>
@@ -27,9 +36,129 @@
       </tbody>
     </table>
   {% else %}
-    <p style="color:var(--muted);">Aún no hay películas registradas. Haz clic en <strong>+ Nueva Película</strong> para crear la primera.</p>
+    <p style="color:var(--muted);">{% if pq %}Ningún título coincide con «{{ pq }}».{% else %}Aún no hay títulos. Usa <strong>+ Nueva película</strong> o <strong>+ Nueva serie</strong> para crear el primero.{% endif %}</p>
+  {% endif %}
+  {{ pagination(pager, '/partner?' ~ ('pq=' ~ pq|urlencode ~ '&' if pq else '')) }}
+</div>
+<h2 class="section-title" style="margin-top:28px;">Bibliotecas locales</h2>
+<div class="panel">
+  <p class="muted small">Escanea carpetas de este equipo: indexa vídeos y los empareja con el catálogo. Los archivos <code>.strm</code> se omiten. El escaneo no mueve ni borra archivos.</p>
+  {% if viewer.role.value == 'admin' %}
+  <form method="post" action="/partner/libraries" style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:14px;">
+    <input type="text" name="name" required maxlength="120" placeholder="Nombre" style="flex:1 1 180px;">
+    <input type="text" name="folder_path" required placeholder="Ruta absoluta de la carpeta" style="flex:2 1 320px;">
+    <select name="library_type"><option value="movie">Películas</option><option value="series">Series</option><option value="mixed">Mixta</option></select>
+    <button class="btn" type="submit">Registrar biblioteca</button>
+  </form>
+  {% endif %}
+  {% if libraries %}
+    <table>
+      <thead><tr><th>Biblioteca</th><th>Carpeta</th><th>Tipo</th><th>Último escaneo</th><th>Acciones</th></tr></thead>
+      <tbody>
+        {% for l in libraries %}
+          <tr>
+            <td><strong>{{ l.name }}</strong></td>
+            <td class="small">{{ l.folder_path }}</td>
+            <td class="small">{{ l.library_type }}</td>
+            <td class="small">{{ l.last_scanned_at.strftime('%d/%m/%Y %H:%M') if l.last_scanned_at else '—' }}</td>
+            <td class="actions">
+              <form method="post" action="/partner/libraries/{{ l.id }}/scan"><button class="btn btn-sm" type="submit">Escanear</button></form>
+              {% if viewer.role.value == 'admin' %}
+              <form method="post" action="/partner/libraries/{{ l.id }}/delete"
+                    onsubmit="return confirm('¿Retirar esta biblioteca del índice? Los archivos del disco no se borran.');">
+                <button class="btn btn-danger btn-sm" type="submit">Retirar</button>
+              </form>
+              {% endif %}
+            </td>
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  {% else %}
+    <p class="muted">No hay bibliotecas registradas.</p>
   {% endif %}
 </div>
+
+<h2 class="section-title" style="margin-top:28px;">Enriquecimiento desde TMDB</h2>
+<div class="panel">
+  <p class="muted small">Rellena sólo campos vacíos y añade enlaces de «Dónde ver» (región MX). Pausa de 1,5 a 2,5 s por título. Fichas pendientes: <strong>{{ enrich_pending }}</strong>.</p>
+  {% if not enrich_configured %}<div class="alert error">Falta RASCAL_TMDB_API_KEY en .env: el enriquecimiento está desactivado.</div>{% endif %}
+  <form method="post" action="/partner/enrich/start" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
+    <label>Límite <input type="number" name="limit" value="100" min="1" max="5000" style="width:110px;"></label>
+    <button class="btn" type="submit" {{ '' if enrich_configured else 'disabled' }}>Iniciar en segundo plano</button>
+  </form>
+  <form method="post" action="/partner/enrich/stop" style="margin-top:8px;">
+    <button class="btn btn-secondary" type="submit">Detener de forma limpia</button>
+  </form>
+  <div style="margin-top:14px;height:10px;background:var(--surface-2);border-radius:6px;overflow:hidden;">
+    <div id="enrich-bar" style="height:100%;width:0;background:var(--green);transition:width .4s;"></div>
+  </div>
+  <div id="enrich-text" class="small muted" style="margin-top:6px;">Consultando estado…</div>
+  <pre id="enrich-log" class="small" style="max-height:220px;overflow:auto;white-space:pre-wrap;margin-top:8px;"></pre>
+</div>
+<script nonce="{{ csp_nonce() }}">
+(function () {
+  var bar = document.getElementById('enrich-bar');
+  if (!bar) { return; }
+  var text = document.getElementById('enrich-text');
+  var log = document.getElementById('enrich-log');
+  var labels = { idle: 'Inactivo', running: 'En marcha', completed: 'Completado', stopped: 'Detenido', failed: 'Error' };
+  function tick() {
+    fetch('/api/partner/enrich/status', { credentials: 'same-origin', headers: { Accept: 'application/json' } })
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (s) {
+        if (!s) { text.textContent = 'Sin permisos o sesión caducada.'; return; }
+        var total = s.total || 0;
+        var pct = total ? Math.min(100, Math.round(s.processed * 100 / total)) : (s.status === 'completed' ? 100 : 0);
+        bar.style.width = pct + '%';
+        text.textContent = (labels[s.status] || s.status) + ' · ' + s.processed + ' de ' + total +
+          ' · actualizadas ' + s.updated + ' · omitidas ' + s.skipped + ' · errores ' + s.errors;
+        log.textContent = (s.log || []).join('\n');
+      })
+      .catch(function () { text.textContent = 'Sin conexión con el servidor.'; })
+      .then(function () { setTimeout(tick, 2000); });
+  }
+  tick();
+})();
+</script>
+
+<h2 class="section-title" style="margin-top:28px;">Add-ons externos (protocolo Stremio)</h2>
+<div class="panel">
+  <p class="muted small">Registra un add-on con la URL de su <code>manifest.json</code>. Rascal sólo consulta
+    <strong>subtítulos</strong>. Los recursos <em>stream</em> no se consultan ni se reproducen.</p>
+  <form method="post" action="/partner/addons" style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:14px;">
+    <input type="url" name="manifest_url" required placeholder="https://ejemplo.com/manifest.json" style="flex:1 1 360px;">
+    <button class="btn" type="submit">Añadir add-on</button>
+  </form>
+  {% if addons %}
+    <table>
+      <thead><tr><th>Add-on</th><th>Servidor</th><th>Recursos declarados</th><th>Estado</th><th>Acciones</th></tr></thead>
+      <tbody>
+        {% for a in addons %}
+          <tr>
+            <td><strong>{{ a.name }}</strong>{% if a.description %}<div class="muted small">{{ a.description }}</div>{% endif %}</td>
+            <td class="small">{{ a.base_url }}</td>
+            <td class="small">{{ a.resources_json }} · {{ a.types_json }}</td>
+            <td>{{ 'activo' if a.is_enabled else 'desactivado' }}</td>
+            <td class="actions">
+              <form method="post" action="/partner/addons/{{ a.id }}/toggle">
+                <input type="hidden" name="enabled" value="{{ '0' if a.is_enabled else '1' }}">
+                <button class="btn btn-secondary btn-sm" type="submit">{{ 'Desactivar' if a.is_enabled else 'Activar' }}</button>
+              </form>
+              <form method="post" action="/partner/addons/{{ a.id }}/delete"
+                    onsubmit="return confirm('¿Eliminar este add-on del catálogo?');">
+                <button class="btn btn-danger btn-sm" type="submit">Eliminar</button>
+              </form>
+            </td>
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  {% else %}
+    <p class="muted">Aún no hay add-ons registrados.</p>
+  {% endif %}
+</div>
+
 {% if requests is not none %}
 <h2 class="section-title" style="margin-top:28px;">Solicitudes de Partner ({{ requests|length }})</h2>
 <div class="panel">
@@ -41,7 +170,7 @@
           <tr>
             <td><strong>@{{ r.user.username }}</strong>{% if r.display_name %}<div class="muted small">{{ r.display_name }}</div>{% endif %}</td>
             <td style="max-width:420px;white-space:pre-wrap;">{{ r.reason }}</td>
-            <td>{% if r.portfolio_url %}<a href="{{ r.portfolio_url }}" target="_blank" rel="noopener">Ver</a>{% else %}—{% endif %}</td>
+            <td>{% if r.portfolio_url %}<a href="{{ r.portfolio_url }}" target="_blank" rel="noopener noreferrer">Ver</a>{% else %}—{% endif %}</td>
             <td class="small">{{ r.created_at.strftime('%d/%m/%Y') }}</td>
             <td class="actions">
               <form method="post" action="/partner/requests/{{ r.id }}/approve"><button class="btn btn-sm" type="submit">Aprobar → Partner</button></form>
