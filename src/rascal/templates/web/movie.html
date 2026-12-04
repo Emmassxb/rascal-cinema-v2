@@ -209,6 +209,30 @@
       </p>
     {% endif %}
 
+    {% if viewer %}
+      <div style="margin:8px 0 12px;"><a class="btn btn-secondary btn-sm" href="/movie/{{ movie.slug }}?refresh=1{{ episode_qs }}#p2p">↻ Actualizar fuentes de add-ons</a></div>
+    {% endif %}
+
+    {% if local_files %}
+      <h4 style="margin:14px 0 8px;">Archivos en biblioteca local</h4>
+      <div class="table-responsive" style="margin-bottom:14px;">
+        <table class="sources-table">
+          <thead><tr><th>Archivo</th><th>Calidad</th><th>Idioma</th><th>Tamaño</th><th>Acciones</th></tr></thead>
+          <tbody>
+            {% for lf in local_files %}
+              <tr{% if selected_local and lf.id == selected_local.id %} class="is-selected"{% endif %}>
+                <td><strong>{{ lf.relative_path }}</strong><div class="muted small">{{ 'Remux FFmpeg' if lf.relative_path.lower().endswith(('.mkv', '.avi', '.ts')) else 'Directo HTML5' }}</div></td>
+                <td>{{ lf.quality or '—' }}</td>
+                <td>{{ lf.audio_language or '—' }}</td>
+                <td>{{ fmt_bytes(lf.size_bytes) }}</td>
+                <td class="actions">{% if viewer %}<a class="btn btn-sm" href="/movie/{{ movie.slug }}?local_file={{ lf.id }}{{ episode_qs }}#p2p">▶ Reproducir local</a>{% else %}<a class="btn btn-secondary btn-sm" href="/login">Inicia sesión</a>{% endif %} {% if viewer and lf.id %}<form method="post" action="/library-files/{{ lf.id }}/discard" style="display:inline;"><button class="btn btn-secondary btn-sm" type="submit">🗑 Desechar</button></form>{% endif %}</td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    {% endif %}
+
     {% if sources %}
       <div class="table-responsive">
         <table class="sources-table">
@@ -232,6 +256,7 @@
                   {% if s.status_message and s.status.value in ('error', 'pending') %}<div class="muted small">{{ s.status_message }}</div>{% endif %}
                 </td>
                 <td class="actions"><div class="actions-inner">
+                  {% if viewer %}<form method="post" action="/sources/{{ s.id }}/download-local" style="display:inline;"><button class="btn btn-secondary btn-sm" type="submit">⬇ Guardar local</button></form>{% endif %}
                   {% if s.status.value == 'disabled' %}
                     <span class="muted small">Desactivada</span>
                   {% elif viewer %}

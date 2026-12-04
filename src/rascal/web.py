@@ -31,7 +31,7 @@ from rascal.auth.service import (
 )
 from rascal.config import Settings
 from rascal.data.db import get_sessionmaker, session_scope
-from rascal.data.enums import ColorKind, CreditRole, MediaType, Role, SourceStatus
+from rascal.data.enums import ColorKind, CreditRole, MediaType, PlaybackMode, Role, SourceStatus
 from rascal.data.models import LibraryFile, MediaLibrary, MediaSource, Movie, StremioAddon, User, utcnow
 from rascal.domain.schemas import (
     CastInput,
@@ -61,7 +61,7 @@ from rascal.domain.services.deletion import DeletionError
 from rascal.domain.services.enrichment import EnrichmentService
 from rascal.domain.services.library_scanner import scan_library
 from rascal.media.library_paths import UnsafePath, resolve_inside, validate_library_root
-from rascal.media.subtitles import SubtitleError, decode_text, to_webvtt
+from rascal.media.subtitles import SubtitleError, decode_text, to_webvtt, webvtt_bytes
 from rascal.providers.metadata import TmdbMetadataProvider
 from rascal.providers.stremio_addon import url_matches_addons
 from rascal.security.urls import UnsafeUrl, assert_public_host, validate_external_url
@@ -379,7 +379,7 @@ def create_web_router(settings: Settings | None = None, session_factory: Any = N
         path = ctx.providers.local_subtitles.file_path(MediaTarget(movie_id=0, episode_id=episode_id), filename)
         if path is None:
             raise HTTPException(status_code=404, detail="Subtítulo no encontrado")
-        return Response(content=path.read_bytes(), media_type="text/vtt; charset=utf-8",
+        return Response(content=webvtt_bytes(path.read_bytes()), media_type="text/vtt; charset=utf-8",
                         headers={"Cache-Control": "no-cache"})
 
     @router.get("/subtitles/{movie_id}/{filename}")
@@ -390,7 +390,7 @@ def create_web_router(settings: Settings | None = None, session_factory: Any = N
         path = subtitles_base / str(int(movie_id)) / safe_name
         if not path.is_file():
             raise HTTPException(status_code=404, detail="Subtítulo no encontrado")
-        return Response(content=path.read_bytes(), media_type="text/vtt; charset=utf-8",
+        return Response(content=webvtt_bytes(path.read_bytes()), media_type="text/vtt; charset=utf-8",
                         headers={"Cache-Control": "no-cache"})
 
     @router.get("/avatars/{filename}")
@@ -521,6 +521,8 @@ def create_web_router(settings: Settings | None = None, session_factory: Any = N
         request: Request,
         slug: str,
         source: int | None = None,
+        local_file: int | None = None,
+        refresh: int = 0,
         play: str = "",
         season: int | None = None,
         episode: int | None = None,
@@ -547,12 +549,13 @@ def create_web_router(settings: Settings | None = None, session_factory: Any = N
             # ── Series: temporada → capítulo → fuentes del capítulo ──────────────
             selected_season = selected_episode = None
             episodes: list[Any] = []
-            try:
-                from rascal.providers.addon_streams import fetch_and_save_movie_streams
-                if fetch_and_save_movie_streams(session, movie, only_missing=True):
-                    session.expire(movie, ["sources"])
-            except Exception as _e:
-                print("[ADDON ERROR]", _e, flush=True)
+            if not movie.is_series:
+                try:
+                    from rascal.providers.addon_streams import fetch_and_save_movie_streams
+                    if fetch_and_save_movie_streams(session, movie, only_missing=False, force=bool(refresh)):
+                        session.expire(movie, ["sources"])
+                except Exception as _e:
+                    print("[ADDON ERROR]", _e, flush=True)
             sources = list(movie.sources)
             if movie.is_series:
                 series_q = SeriesQueries(session)
@@ -569,6 +572,12 @@ def create_web_router(settings: Settings | None = None, session_factory: Any = N
                 if selected_season is not None:
                     episodes = series_q.episodes(selected_season.id, include_disabled_sources=can_edit)
                     selected_episode = next((e for e in episodes if e.id == episode), None)
+                if selected_episode is not None:
+                    try:
+                        from rascal.providers.addon_streams import fetch_and_save_movie_streams
+                        fetch_and_save_movie_streams(session, movie, episode=selected_episode, only_missing=False, force=bool(refresh))
+                    except Exception as _e:
+                        print("[ADDON SERIES ERROR]", _e, flush=True)
                 sources = (
                     queries.title_sources(movie.id, movie.owner_id, episode_id=selected_episode.id)
                     if selected_episode else []
@@ -582,9 +591,25 @@ def create_web_router(settings: Settings | None = None, session_factory: Any = N
                     playable = [x for x in sources if x.status.value != "disabled"]
                     selected_source = playable[0] if playable else sources[0]
 
+            lf_stmt = select(LibraryFile).where(LibraryFile.movie_id == movie.id).order_by(LibraryFile.id)
+            if movie.is_series and selected_episode is not None:
+                lf_stmt = lf_stmt.where(
+                    LibraryFile.season_number == selected_episode.season_number,
+                    LibraryFile.episode_number == selected_episode.episode_number,
+                )
+            elif movie.is_series:
+                lf_stmt = lf_stmt.where(LibraryFile.id == -1)
+            local_files = list(session.scalars(lf_stmt))
+            selected_local = next((lf for lf in local_files if lf.id == local_file), None)
+
             player_src = stream_err = None
             plan = ctx.providers.plan(selected_source) if selected_source is not None else None
-            if play.lower() in ("1", "true", "yes") and selected_source is not None and plan is not None:
+            if selected_local is not None:
+                if viewer is None:
+                    stream_err = "Inicia sesión para reproducir archivos locales."
+                else:
+                    player_src = f"/player/local/{selected_local.id}"
+            elif play.lower() in ("1", "true", "yes") and selected_source is not None and plan is not None:
                 if viewer is None:
                     stream_err = "Inicia sesión para reproducir esta versión."
                 elif selected_source.status.value == "disabled":
@@ -616,6 +641,8 @@ def create_web_router(settings: Settings | None = None, session_factory: Any = N
                 in_watchlist=in_watchlist,
                 is_favorite=is_favorite,
                 sources=sources,
+                local_files=local_files,
+                selected_local=selected_local,
                 selected_source=selected_source,
                 selected_plan=plan,
                 player_src=player_src,
@@ -1506,6 +1533,8 @@ def create_web_router(settings: Settings | None = None, session_factory: Any = N
                 return RedirectResponse("/partner", status_code=303)
             try:
                 AddonService(session, viewer).register(manifest_url.strip()[:1000])
+                from rascal.providers.addon_streams import clear_addons_cooldown
+                clear_addons_cooldown()
                 return RedirectResponse("/partner?msg=" + quote("Add-on registrado y validado"), status_code=303)
             except Exception as exc:  # noqa: BLE001
                 return RedirectResponse("/partner?err=" + quote(str(exc)), status_code=303)
@@ -1518,7 +1547,59 @@ def create_web_router(settings: Settings | None = None, session_factory: Any = N
                 return RedirectResponse("/partner", status_code=303)
             try:
                 AddonService(session, viewer).set_enabled(addon_id, enabled == "1")
+                from rascal.providers.addon_streams import clear_addons_cooldown
+                clear_addons_cooldown()
                 return RedirectResponse("/partner?msg=" + quote("Estado del add-on actualizado"), status_code=303)
+            except Exception as exc:  # noqa: BLE001
+                return RedirectResponse("/partner?err=" + quote(str(exc)), status_code=303)
+
+    @router.post("/sources/{source_id}/download-local")
+    def source_download_local(request: Request, source_id: int):
+        with session_scope(factory) as session:
+            viewer = current_viewer(request, session)
+            if not viewer:
+                return RedirectResponse("/login", status_code=303)
+            src = session.get(MediaSource, source_id)
+            if src is None:
+                return RedirectResponse("/", status_code=303)
+            movie = session.get(Movie, src.movie_id)
+            slug = movie.slug if movie else ""
+        from rascal.streaming.local_downloads import start_source_download
+        res = start_source_download(factory, cfg, source_id)
+        msg = res.get("job", {}).get("message") or res.get("error") or "Descarga iniciada"
+        return RedirectResponse(f"/movie/{slug}?msg=" + quote(str(msg)), status_code=303)
+
+    @router.post("/library-files/{file_id}/discard")
+    def library_file_discard(request: Request, file_id: int):
+        with session_scope(factory) as session:
+            viewer = current_viewer(request, session)
+            if not viewer:
+                return RedirectResponse("/login", status_code=303)
+            lf = session.get(LibraryFile, file_id)
+            slug = ""
+            if lf is not None and getattr(lf, "movie_id", None):
+                mov = session.get(Movie, lf.movie_id)
+                slug = mov.slug if mov else ""
+            from rascal.streaming.local_downloads import discard_library_file
+            ok, msg = discard_library_file(session, file_id)
+        param = "msg" if ok else "err"
+        dest = f"/movie/{slug}?{param}=" + quote(msg) if slug else f"/?{param}=" + quote(msg)
+        return RedirectResponse(dest, status_code=303)
+
+    @router.post("/partner/addons/sync-catalogs")
+    def partner_addon_sync_catalogs(request: Request):
+        with session_scope(factory) as session:
+            viewer = current_viewer(request, session)
+            if not viewer or viewer.role not in PARTNER_ROLES:
+                return RedirectResponse("/partner", status_code=303)
+            try:
+                from rascal.providers.addon_streams import clear_addons_cooldown, sync_addon_catalogs
+                clear_addons_cooldown()
+                added = sync_addon_catalogs(session, max_per_catalog=30)
+                return RedirectResponse(
+                    "/partner?msg=" + quote(f"Catálogos sincronizados: {added} títulos nuevos importados"),
+                    status_code=303,
+                )
             except Exception as exc:  # noqa: BLE001
                 return RedirectResponse("/partner?err=" + quote(str(exc)), status_code=303)
 
@@ -1533,6 +1614,107 @@ def create_web_router(settings: Settings | None = None, session_factory: Any = N
                 return RedirectResponse("/partner?msg=" + quote("Add-on eliminado"), status_code=303)
             except Exception as exc:  # noqa: BLE001
                 return RedirectResponse("/partner?err=" + quote(str(exc)), status_code=303)
+
+    def _resolve_local_library_path(session: Any, file_id: int) -> tuple[LibraryFile, Path]:
+        item = session.get(LibraryFile, file_id)
+        library = session.get(MediaLibrary, item.library_id) if item else None
+        if item is None or library is None or not library.is_enabled:
+            raise HTTPException(status_code=404, detail="Archivo no encontrado")
+        try:
+            path = resolve_inside(validate_library_root(library.folder_path), item.relative_path)
+        except UnsafePath as exc:
+            raise HTTPException(status_code=404, detail="Archivo no disponible") from exc
+        if not path.is_file():
+            raise HTTPException(status_code=404, detail="Archivo no existe en disco")
+        return item, path
+
+    def _find_local_subtitles(video_path: Path) -> list[Path]:
+        parent = video_path.parent
+        if not parent.is_dir():
+            return []
+        stem = video_path.stem.lower()
+        exact, others = [], []
+        for p in sorted(parent.iterdir()):
+            if p.is_file() and p.suffix.lower() in (".srt", ".vtt"):
+                (exact if p.stem.lower().startswith(stem) else others).append(p)
+        return (exact or others)[:10]
+
+    @router.get("/remux/local/{file_id}")
+    async def remux_library_file(request: Request, file_id: int, start: float = 0.0, mode: str = "remux_audio"):
+        with session_scope(factory) as session:
+            if current_viewer(request, session) is None:
+                return JSONResponse({"error": "Inicia sesión."}, status_code=401)
+            _, path = _resolve_local_library_path(session, file_id)
+        from rascal.streaming.media import build_ffmpeg_command, ffmpeg_stream
+        pb = PlaybackMode.TRANSCODE if mode == "transcode" else PlaybackMode.REMUX_AUDIO
+        cmd = build_ffmpeg_command(cfg, str(path), pb, start_s=max(0.0, float(start)))
+        return StreamingResponse(
+            ffmpeg_stream(cmd),
+            media_type="video/mp4",
+            headers={"Cache-Control": "private, no-store"},
+        )
+
+    @router.get("/subtitles/local/{file_id}/{idx}")
+    def local_library_subtitle(request: Request, file_id: int, idx: int):
+        with session_scope(factory) as session:
+            if current_viewer(request, session) is None:
+                return JSONResponse({"error": "Inicia sesión."}, status_code=401)
+            _, path = _resolve_local_library_path(session, file_id)
+        subs = _find_local_subtitles(path)
+        if idx < 0 or idx >= len(subs):
+            raise HTTPException(status_code=404, detail="Subtítulo no encontrado")
+        return Response(
+            content=webvtt_bytes(subs[idx].read_bytes()),
+            media_type="text/vtt; charset=utf-8",
+            headers={"Cache-Control": "no-cache"},
+        )
+
+    @router.get("/player/local/{file_id}", response_class=HTMLResponse)
+    def local_library_player(request: Request, file_id: int, t: float = 0.0):
+        with session_scope(factory) as session:
+            if current_viewer(request, session) is None:
+                raise HTTPException(status_code=401, detail="Inicia sesión")
+            item, path = _resolve_local_library_path(session, file_id)
+            movie = session.get(Movie, item.movie_id) if item.movie_id else None
+            title = f"{movie.title} · {path.name}" if movie else path.name
+            movie_id = movie.id if movie else None
+        needs_remux = path.suffix.lower() in (".mkv", ".avi", ".ts", ".m2ts", ".mov")
+        subs_paths = _find_local_subtitles(path)
+        subtitles = [
+            {
+                "url": f"/subtitles/local/{file_id}/{idx}",
+                "srclang": "es" if any(k in sp.stem.lower() for k in ("es", "spa", "lat", "cast")) else "und",
+                "label": sp.stem,
+            }
+            for idx, sp in enumerate(subs_paths)
+        ]
+        config = {
+            "sourceId": file_id,
+            "mode": "remux_audio" if needs_remux else "direct",
+            "sourceType": "direct_url",
+            "isP2P": False,
+            "streamUrl": f"/stream/local/{file_id}",
+            "remuxUrl": f"/remux/local/{file_id}?t=1",
+            "statusUrl": None,
+            "mime": "video/mp4",
+            "durationS": None,
+            "startAt": max(0.0, float(t)),
+            "alternatives": [],
+            "subtitles": subtitles,
+            "movieId": movie_id,
+            "season": item.season_number,
+            "episode": item.episode_number,
+        }
+        import html as _html
+        from importlib import resources as _res
+        from string import Template as _Tpl
+        tpl = _Tpl(_res.files("rascal.streaming").joinpath("templates/player.html").read_text(encoding="utf-8"))
+        page = tpl.safe_substitute(
+            title=_html.escape(title),
+            config_json=json.dumps(config).replace("</", "<\/"),
+            nonce="rascal",
+        )
+        return HTMLResponse(page, headers={"Cache-Control": "no-store"})
 
     @router.get("/api/addons/subtitles/{movie_id}")
     def addon_subtitles(request: Request, movie_id: int, season: int | None = None, episode: int | None = None):
@@ -1710,12 +1892,12 @@ def create_web_router(settings: Settings | None = None, session_factory: Any = N
                             return JSONResponse({"error": "El subtítulo supera el tamaño permitido."}, status_code=502)
         except httpx.HTTPError:
             return JSONResponse({"error": "El add-on no respondió a tiempo."}, status_code=502)
-        text = decode_text(bytes(received))
-        if not text.lstrip("\ufeff").startswith("WEBVTT"):
-            try:
-                text = to_webvtt(text)  # .srt → WebVTT al vuelo, con el mismo conversor que las subidas
-            except SubtitleError:
-                return JSONResponse({"error": "El contenido no es un subtítulo válido."}, status_code=422)
+        try:
+            # .srt o .vtt → WebVTT UTF-8 sin BOM, con el mismo conversor que las subidas (también normaliza
+            # los .vtt que llegan con comas, CRLF o BOM).
+            text = to_webvtt(decode_text(bytes(received)))
+        except SubtitleError:
+            return JSONResponse({"error": "El contenido no es un subtítulo válido."}, status_code=422)
         return Response(content=text.encode("utf-8"), media_type="text/vtt; charset=utf-8",
                         headers={"Cache-Control": "private, max-age=600"})
 

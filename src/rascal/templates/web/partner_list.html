@@ -124,11 +124,14 @@
 
 <h2 class="section-title" style="margin-top:28px;">Add-ons externos (protocolo Stremio)</h2>
 <div class="panel">
-  <p class="muted small">Registra un add-on con la URL de su <code>manifest.json</code>. Rascal sólo consulta
-    <strong>subtítulos</strong>. Los recursos <em>stream</em> no se consultan ni se reproducen.</p>
+  <p class="muted small">Registra un add-on compatible con Stremio mediante la URL de su <code>manifest.json</code>.
+    Rascal consulta <strong>streams</strong> y <strong>subtítulos</strong> de todos los add-ons activos.</p>
   <form method="post" action="/partner/addons" style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:14px;">
     <input type="url" name="manifest_url" required placeholder="https://ejemplo.com/manifest.json" style="flex:1 1 360px;">
     <button class="btn" type="submit">Añadir add-on</button>
+  </form>
+  <form method="post" action="/partner/addons/sync-catalogs" style="margin-bottom:14px;">
+    <button class="btn btn-secondary btn-sm" type="submit">↻ Sincronizar catálogos de add-ons ahora</button>
   </form>
   {% if addons %}
     <table>

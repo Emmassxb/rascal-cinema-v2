@@ -1,15 +1,24 @@
+from __future__ import annotations
+
 import hashlib
 import re
+import threading
 import time
 from urllib.parse import quote
 
 import httpx
 from sqlalchemy import select, text
+from sqlalchemy.exc import IntegrityError
 
-from rascal.data.models import MediaSource, Movie, User
+from rascal.data.models import Episode, MediaSource, Movie, User
 
-_COOLDOWN: dict[int, float] = {}
-COOLDOWN_SECONDS = 900  # 15 minutos entre consultas por película
+_COOLDOWN: dict[tuple[int, int | None], float] = {}
+COOLDOWN_SECONDS = 900  # 15 minutos entre actualizaciones automáticas por título
+
+
+def clear_addons_cooldown() -> None:
+    """Fuerza que la próxima apertura de cualquier ficha reconsulte todos los add-ons."""
+    _COOLDOWN.clear()
 
 
 def _resolve_enum(col, prefs: list[str]) -> str:
@@ -49,6 +58,19 @@ def _detect_lang(txt: str) -> str:
     return "Original"
 
 
+def _detect_playback_mode(txt: str, direct_url: str | None) -> str:
+    u = f"{txt} {direct_url or ''}".upper()
+    if any(tok in u for tok in ("HEVC", "H265", "H.265", "X265", "10BIT", "10-BIT", "XVID")):
+        return "transcode"
+    if any(tok in u for tok in ("EAC3", "AC3", "DTS", "TRUEHD", "FLAC", "DDP5", "DD5", ".MKV", ".AVI")):
+        return "remux_audio"
+    if direct_url:
+        return "direct"
+    if any(tok in u for tok in (".MP4", ".WEBM", ".MOV")):
+        return "direct"
+    return "remux"
+
+
 def _extract_seeds(txt: str) -> int:
     m = re.search(r"(?:👤|seeders?[:\s]*)\s*(\d+)", txt, re.IGNORECASE)
     return int(m.group(1)) if m else 0
@@ -59,80 +81,95 @@ def _extract_size(txt: str) -> str:
     return m.group(1).upper() if m else ""
 
 
-def _get_enabled_addons(session) -> list[tuple[str, str]]:
+def _get_enabled_addons(session) -> list[tuple[str, str, str]]:
     cols_info = session.execute(text("PRAGMA table_info(stremio_addons)")).fetchall()
     col_names = [row[1] for row in cols_info]
     if not col_names:
         return []
-
     url_col = next((c for c in ("base_url", "manifest_url", "url") if c in col_names), None)
     if not url_col:
         return []
-
+    man_col = "manifest_url" if "manifest_url" in col_names else url_col
     name_col = "name" if "name" in col_names else url_col
     where_clause = "WHERE is_enabled = 1" if "is_enabled" in col_names else ""
     rows = session.execute(
-        text(f"SELECT {name_col}, {url_col} FROM stremio_addons {where_clause}")
+        text(f"SELECT {name_col}, {url_col}, {man_col} FROM stremio_addons {where_clause}")
     ).fetchall()
-
-    addons: list[tuple[str, str]] = []
-    for name, raw_url in rows:
+    addons: list[tuple[str, str, str]] = []
+    for name, raw_url, raw_man in rows:
         if not raw_url:
             continue
         clean = str(raw_url).split("?")[0].strip()
         if clean.endswith("/manifest.json"):
             clean = clean[: -len("/manifest.json")]
         clean = clean.rstrip("/")
+        manifest_full = str(raw_man or f"{clean}/manifest.json").strip()
         if clean.startswith(("http://", "https://")):
-            addons.append((str(name or "Add-on"), clean))
+            addons.append((str(name or "Add-on"), clean, manifest_full))
     return addons
 
 
 def fetch_and_save_movie_streams(
     session,
     movie: Movie,
-    max_sources: int = 5,
-    only_missing: bool = True,
+    *,
+    episode: Episode | None = None,
+    max_sources: int = 12,
+    only_missing: bool = False,
     force: bool = False,
 ) -> int:
+    """Consulta todos los add-ons activos y actualiza automáticamente las fuentes disponibles."""
     mid = int(movie.id)
+    ep_id = int(episode.id) if episode is not None else None
 
-    if only_missing:
-        existing = session.scalar(
-            select(MediaSource.id).where(MediaSource.movie_id == mid).limit(1)
-        )
-        if existing is not None:
+    if only_missing and not force:
+        q = select(MediaSource.id).where(MediaSource.movie_id == mid)
+        q = q.where(MediaSource.episode_id == ep_id) if ep_id is not None else q.where(MediaSource.episode_id.is_(None))
+        if session.scalar(q.limit(1)) is not None:
             return 0
 
     now = time.time()
-    if not force and (now - _COOLDOWN.get(mid, 0)) < COOLDOWN_SECONDS:
+    cache_key = (mid, ep_id)
+    if not force and (now - _COOLDOWN.get(cache_key, 0)) < COOLDOWN_SECONDS:
         return 0
-    _COOLDOWN[mid] = now
+    _COOLDOWN[cache_key] = now
 
     addons = _get_enabled_addons(session)
     if not addons:
         return 0
 
-    ext_ids: list[str] = []
+    base_ids: list[str] = []
     if getattr(movie, "imdb_id", None):
-        ext_ids.append(str(movie.imdb_id).strip())
+        base_ids.append(str(movie.imdb_id).strip())
     if getattr(movie, "tmdb_id", None):
-        ext_ids.append(f"tmdb:{int(movie.tmdb_id)}")
-    if not ext_ids:
+        base_ids.append(f"tmdb:{int(movie.tmdb_id)}")
+    if not base_ids:
         return 0
 
-    media_type = (
-        "series"
-        if getattr(movie, "is_series", False)
-        else "movie"
-    )
-    candidates: list[dict] = []
+    is_series = bool(getattr(movie, "is_series", False))
+    if is_series and episode is None:
+        return 0
 
-    for addon_name, base_url in addons:
+    media_type = "series" if is_series else "movie"
+    if is_series and episode is not None:
+        s_num = int(getattr(episode, "season_number", None) or episode.season.season_number)
+        e_num = int(episode.episode_number)
+        ext_ids = [f"{bid}:{s_num}:{e_num}" for bid in base_ids]
+    else:
+        ext_ids = base_ids
+
+    candidates: list[dict] = []
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0",
+        "Accept": "application/json",
+    }
+
+    for addon_name, base_url, _ in addons:
+        addon_hits: list[dict] = []
         for ext_id in ext_ids:
-            endpoint = f"{base_url}/stream/{media_type}/{ext_id}.json"
+            endpoint = f"{base_url}/stream/{media_type}/{quote(ext_id, safe=':')}.json"
             try:
-                resp = httpx.get(endpoint, timeout=12.0, follow_redirects=True, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0", "Accept": "application/json"})
+                resp = httpx.get(endpoint, timeout=12.0, follow_redirects=True, headers=headers)
                 if resp.status_code != 200:
                     continue
                 payload = resp.json()
@@ -146,7 +183,9 @@ def fetch_and_save_movie_streams(
             for st in streams:
                 raw_name = str(st.get("name") or "")
                 raw_title = str(st.get("title") or st.get("description") or "")
-                full_txt = f"{raw_name} {raw_title}".strip()
+                hints = st.get("behaviorHints") if isinstance(st.get("behaviorHints"), dict) else {}
+                filename = str(hints.get("filename") or "")
+                full_txt = f"{raw_name} {raw_title} {filename}".strip()
 
                 direct_url = str(st.get("url") or "").strip()
                 info_hash = str(st.get("infoHash") or "").strip().lower()
@@ -159,32 +198,30 @@ def fetch_and_save_movie_streams(
                 lang = _detect_lang(full_txt)
                 seeds = _extract_seeds(full_txt)
                 size_lbl = _extract_size(full_txt)
+                valid_url = direct_url if direct_url.startswith(("http://", "https://")) else None
+                pb_mode = _detect_playback_mode(full_txt, valid_url)
 
-                lang_score = (
-                    3
-                    if lang == "Español Latino"
-                    else (2 if lang in ("Dual", "Castellano") else 1)
-                )
+                lang_score = 3 if lang == "Español Latino" else (2 if lang in ("Dual", "Castellano") else 1)
                 qual_score = 3 if quality == "1080p" else (2 if quality == "4K" else 1)
                 score = (lang_score * 10000) + (qual_score * 1000) + seeds
 
-                candidates.append(
-                    {
-                        "score": score,
-                        "addon": addon_name,
-                        "direct_url": direct_url
-                        if direct_url.startswith(("http://", "https://"))
-                        else None,
-                        "info_hash": info_hash or None,
-                        "file_idx": int(file_idx) if file_idx is not None else None,
-                        "sources": st.get("sources") or [],
-                        "quality": quality,
-                        "lang": lang,
-                        "size": size_lbl,
-                        "seeds": seeds,
-                    }
-                )
+                addon_hits.append({
+                    "score": score,
+                    "addon": addon_name,
+                    "direct_url": valid_url,
+                    "info_hash": info_hash or None,
+                    "file_idx": int(file_idx) if file_idx is not None else None,
+                    "file_path": filename or None,
+                    "sources": st.get("sources") or [],
+                    "quality": quality,
+                    "lang": lang,
+                    "size": size_lbl,
+                    "seeds": seeds,
+                    "playback_mode": pb_mode,
+                })
             break
+        addon_hits.sort(key=lambda x: x["score"], reverse=True)
+        candidates.extend(addon_hits[:4])
 
     if not candidates:
         return 0
@@ -192,25 +229,22 @@ def fetch_and_save_movie_streams(
     candidates.sort(key=lambda x: x["score"], reverse=True)
     table = MediaSource.__table__
     cols = {c.name for c in table.columns}
-    admin = session.scalar(
-        select(User).where(User.username == "emmassxb")
-    ) or session.scalar(select(User))
+    admin = session.scalar(select(User).where(User.username == "emmassxb")) or session.scalar(select(User))
     admin_id = int(admin.id) if admin else None
     created = 0
 
     for c in candidates:
         if created >= max_sources:
             break
-
         stream_url = c["direct_url"]
         info_hash = c["info_hash"]
-        url_hash = (
-            hashlib.sha256(stream_url.encode("utf-8")).hexdigest()
-            if stream_url
-            else None
-        )
+        url_hash = hashlib.sha256(stream_url.encode("utf-8")).hexdigest() if stream_url else None
 
         exists_q = select(MediaSource.id).where(MediaSource.movie_id == mid)
+        if ep_id is not None:
+            exists_q = exists_q.where(MediaSource.episode_id == ep_id)
+        else:
+            exists_q = exists_q.where(MediaSource.episode_id.is_(None))
         if url_hash and "url_hash" in cols:
             exists_q = exists_q.where(MediaSource.url_hash == url_hash)
         elif info_hash and "info_hash" in cols:
@@ -233,17 +267,14 @@ def fetch_and_save_movie_streams(
         label = f"{c['quality']} · {c['lang']}{extra}{seeds_txt} [{c['addon']}]"
 
         kind_prefs = (
-            (
-                ["HLS", "M3U8", "URL"]
-                if ".m3u8" in stream_url.lower()
-                else ["URL", "DIRECT_URL", "HTTP", "STREAM"]
-            )
+            (["HLS", "M3U8", "URL"] if ".m3u8" in stream_url.lower() else ["URL", "DIRECT_URL", "HTTP", "STREAM"])
             if stream_url
             else ["MAGNET", "TORRENT", "P2P"]
         )
 
         data = {
             "movie_id": mid,
+            "episode_id": ep_id,
             "kind": _resolve_enum(table.c.kind, kind_prefs),
             "label": label[:180],
             "audio_language": c["lang"],
@@ -253,17 +284,136 @@ def fetch_and_save_movie_streams(
             "stream_url": stream_url,
             "url_hash": url_hash,
             "file_index": c["file_idx"],
-            "status": _resolve_enum(
-                table.c.status, ["READY", "ACTIVE", "AVAILABLE", "PENDING"]
-            ),
+            "file_path": c["file_path"],
+            "playback_mode": _resolve_enum(table.c.playback_mode, [c["playback_mode"], "REMUX", "UNKNOWN"]),
+            "status": _resolve_enum(table.c.status, ["PENDING"]),
             "rights_statement": f"Obtenido vía add-on {c['addon']}",
             "added_by_id": admin_id,
         }
-        session.add(
-            MediaSource(**{k: v for k, v in data.items() if k in cols and v is not None})
-        )
-        created += 1
+        try:
+            with session.begin_nested():
+                session.add(MediaSource(**{k: v for k, v in data.items() if k in cols and v is not None}))
+                session.flush()
+            created += 1
+        except IntegrityError:
+            continue
 
     if created:
         session.commit()
     return created
+
+
+def _slugify(text_val: str) -> str:
+    s = re.sub(r"[^a-z0-9]+", "-", text_val.lower()).strip("-")
+    return s or "titulo"
+
+
+def sync_addon_catalogs(session, *, max_per_catalog: int = 20) -> int:
+    """Importa automáticamente películas y series nuevas desde los catálogos de los add-ons activos."""
+    addons = _get_enabled_addons(session)
+    if not addons:
+        return 0
+
+    table = Movie.__table__
+    cols = {c.name for c in table.columns}
+    admin = session.scalar(select(User).where(User.username == "emmassxb")) or session.scalar(select(User))
+    owner_id = int(admin.id) if admin else None
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0",
+        "Accept": "application/json",
+    }
+    imported = 0
+
+    for _, base_url, manifest_url in addons:
+        try:
+            m_resp = httpx.get(manifest_url, timeout=8.0, follow_redirects=True, headers=headers)
+            if m_resp.status_code != 200:
+                continue
+            manifest = m_resp.json()
+        except Exception:
+            continue
+
+        catalogs = manifest.get("catalogs") or []
+        for cat in catalogs[:4]:
+            ctype = str(cat.get("type") or "")
+            cid = str(cat.get("id") or "")
+            if ctype not in ("movie", "series") or not cid:
+                continue
+            cat_url = f"{base_url}/catalog/{ctype}/{quote(cid)}.json"
+            try:
+                c_resp = httpx.get(cat_url, timeout=10.0, follow_redirects=True, headers=headers)
+                if c_resp.status_code != 200:
+                    continue
+                metas = (c_resp.json().get("metas") or [])[:max_per_catalog]
+            except Exception:
+                continue
+
+            for meta in metas:
+                raw_id = str(meta.get("imdb_id") or meta.get("id") or "").strip()
+                title = str(meta.get("name") or "").strip()
+                if not title or not raw_id.startswith("tt"):
+                    continue
+
+                if "imdb_id" in cols and session.scalar(select(Movie.id).where(Movie.imdb_id == raw_id)) is not None:
+                    continue
+
+                rel = str(meta.get("releaseInfo") or "")
+                ym = re.search(r"(19\d{2}|20\d{2})", rel)
+                year = int(ym.group(1)) if ym else None
+
+                base_slug = _slugify(f"{title}-{year}" if year else title)[:90]
+                slug = base_slug
+                suffix = 2
+                while "slug" in cols and session.scalar(select(Movie.id).where(Movie.slug == slug)) is not None:
+                    slug = f"{base_slug[:84]}-{suffix}"
+                    suffix += 1
+
+                data = {
+                    "title": title[:200],
+                    "original_title": title[:200],
+                    "slug": slug,
+                    "imdb_id": raw_id,
+                    "media_type": _resolve_enum(table.c.media_type, ["SERIES" if ctype == "series" else "MOVIE"]),
+                    "release_year": year,
+                    "overview": str(meta.get("description") or "")[:2000] or None,
+                    "poster_path": str(meta.get("poster") or "")[:500] or None,
+                    "backdrop_path": str(meta.get("background") or "")[:500] or None,
+                    "is_published": True,
+                    "owner_id": owner_id,
+                }
+                try:
+                    with session.begin_nested():
+                        session.add(Movie(**{k: v for k, v in data.items() if k in cols and v is not None}))
+                        session.flush()
+                    imported += 1
+                except IntegrityError:
+                    continue
+
+    if imported:
+        session.commit()
+    return imported
+
+
+_SYNC_STARTED = False
+
+
+def start_catalog_auto_sync(factory, interval_s: int = 1800) -> None:
+    """Hilo en segundo plano que sincroniza catálogos de add-ons al arrancar y cada 30 min."""
+    global _SYNC_STARTED
+    if _SYNC_STARTED:
+        return
+    _SYNC_STARTED = True
+
+    def _worker() -> None:
+        time.sleep(10)
+        while True:
+            try:
+                with factory() as session:
+                    n = sync_addon_catalogs(session)
+                    if n:
+                        print(f"[ADDON CATALOG] {n} títulos nuevos importados automáticamente.", flush=True)
+            except Exception as exc:
+                print("[ADDON CATALOG ERROR]", exc, flush=True)
+            time.sleep(interval_s)
+
+    threading.Thread(target=_worker, name="rascal-addon-sync", daemon=True).start()

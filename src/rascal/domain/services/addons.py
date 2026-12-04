@@ -52,8 +52,6 @@ class AddonService:
                                                      resolve_dns=self.resolve_dns))
         except AddonError as exc:
             raise CatalogError(str(exc)) from exc
-        if self.session.scalar(select(StremioAddon.id).where(StremioAddon.base_url == base)) is not None:
-            raise CatalogError("Ya hay un add-on registrado en ese mismo servidor.")
         addon = StremioAddon(
             name=manifest.name[:120],
             manifest_url=normalized,

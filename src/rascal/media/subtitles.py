@@ -13,7 +13,10 @@ from pathlib import Path
 from urllib.parse import quote
 
 MAX_SUBTITLE_BYTES = 2 * 1024 * 1024
-_TIMESTAMP_RE = re.compile(r"(\d{2}:\d{2}:\d{2}),(\d{3})")
+# Marca de tiempo SRT/VTT tolerante: horas de 1-2 dígitos u omitidas, coma o punto, 1-3 decimales.
+_TIMESTAMP_RE = re.compile(r"(?<![\d:])(?:(\d{1,2}):)?(\d{1,2}):(\d{2})[,.](\d{1,3})(?![\d])")
+# Etiquetas de estilo ASS que algunos .srt arrastran ({\an8}, {\i1}…): el navegador las mostraría como texto.
+_ASS_TAG_RE = re.compile(r"\{\\[^}]*\}")
 # \w es Unicode: conserva "ñ" y acentos. Lo que no sea letra/dígito/_/- (separadores, comillas,
 # dos puntos...) se sustituye, así que nunca aparecen rutas en el nombre.
 _LABEL_SAFE_RE = re.compile(r"[^\w-]+")
@@ -43,15 +46,40 @@ def decode_text(raw: bytes) -> str:
     return raw.decode("utf-8", errors="replace")
 
 
+def _fix_timestamp(match: re.Match[str]) -> str:
+    hours, minutes, seconds, millis = match.groups()
+    return f"{int(hours or 0):02d}:{int(minutes):02d}:{seconds}.{millis.ljust(3, '0')}"
+
+
 def to_webvtt(text: str) -> str:
-    """Convierte SRT o VTT a WebVTT válido (cabecera ``WEBVTT`` y punto decimal)."""
-    text = text.replace("\r\n", "\n").replace("\r", "\n").lstrip("\ufeff")
+    """Convierte SRT o VTT a WebVTT válido en UTF-8: sin BOM, cabecera ``WEBVTT`` y punto decimal."""
+    text = text.replace("\r\n", "\n").replace("\r", "\n").replace("\x00", "")
+    text = text.lstrip("\ufeff \t\n").replace("\ufeff", "")
     if "-->" not in text:
         raise SubtitleError("El archivo no contiene marcas de tiempo (-->): ¿es un .srt o .vtt válido?")
-    body = _TIMESTAMP_RE.sub(r"\1.\2", text).strip()
+    lines = []
+    for line in text.split("\n"):
+        if "-->" in line:
+            line = _TIMESTAMP_RE.sub(_fix_timestamp, line)
+        else:
+            line = _ASS_TAG_RE.sub("", line)
+        lines.append(line.rstrip())
+    body = "\n".join(lines).strip()
     if body.startswith("WEBVTT"):
         return body + "\n"
     return "WEBVTT\n\n" + body + "\n"
+
+
+def webvtt_bytes(raw: bytes) -> bytes:
+    """Bytes listos para servir como ``text/vtt; charset=utf-8``: siempre UTF-8 sin BOM.
+
+    Normaliza también archivos guardados antes de esta versión. Si el contenido no tiene marcas
+    de tiempo se devuelve tal cual (sin BOM): el navegador lo ignorará igual que antes.
+    """
+    try:
+        return to_webvtt(decode_text(raw)).encode("utf-8")
+    except SubtitleError:
+        return raw[3:] if raw.startswith(b"\xef\xbb\xbf") else raw
 
 
 def safe_label(label: str | None, fallback: str = "subtitulo") -> str:

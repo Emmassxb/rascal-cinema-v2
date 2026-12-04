@@ -166,10 +166,13 @@ def create_app(
                 raise HTTPException(404, "Fuente no encontrada")
             movie = session.get(Movie, source.movie_id)
             title = movie.title if movie else source.display_name or "Video"
+            season_num = episode_num = None
             if source.episode_id is not None:
                 episode = session.get(Episode, source.episode_id)
                 if episode is not None:
-                    title = f"{title} · T{episode.season.season_number}E{episode.episode_number}" + (
+                    season_num = episode.season.season_number
+                    episode_num = episode.episode_number
+                    title = f"{title} · T{season_num}E{episode_num}" + (
                         f" · {episode.title}" if episode.title else ""
                     )
             plan = providers.plan(source)
@@ -179,6 +182,8 @@ def create_app(
                 "plan": plan,
                 "movie_id": source.movie_id,
                 "episode_id": source.episode_id,
+                "season_number": season_num,
+                "episode_number": episode_num,
                 "status": source.status,
                 "mode": source.playback_mode,
                 "container": source.container,
@@ -428,27 +433,35 @@ def create_app(
         return await _serve_bytes(request, source_id)
 
     @app.get("/remux/{source_id}", dependencies=[Depends(require_play)])
-    async def remux(request: Request, source_id: int, start: Annotated[float, Query(ge=0)] = 0.0) -> Response:
-        info = await _ensure_running(request, source_id)
-        mode: PlaybackMode = info["mode"]
-        if mode in (PlaybackMode.UNKNOWN, PlaybackMode.DIRECT):
-            mode = PlaybackMode.REMUX  # intento sin recodificar (seguro para H.264/AAC)
-        if mode is PlaybackMode.TRANSCODE and not settings.allow_full_transcode:
-            raise HTTPException(422, "Transcodificación completa deshabilitada en este servidor")
-        if mode is PlaybackMode.UNSUPPORTED:
-            raise HTTPException(422, "Formato no reproducible en navegador")
-        try:
-            await _engine(request).target(source_id, timeout=settings.stream_metadata_timeout_s)
-        except MetadataTimeout as exc:
-            return JSONResponse({"detail": str(exc)}, status_code=503, headers={"Retry-After": "5"})
-        url = (
-            f"{settings.streamer_internal_url}/internal/raw/{source_id}"
-            f"?token={quote(internal_token(secret, source_id=source_id))}"
-        )
-        cmd = build_ffmpeg_command(settings, url, mode, start_s=start)
+    async def remux(
+        request: Request,
+        source_id: int,
+        start: Annotated[float, Query(ge=0)] = 0.0,
+        mode: Annotated[str | None, Query()] = None,
+    ) -> Response:
+        info = await _ensure_running(request, source_id, allow_direct=True)
+        pb_mode: PlaybackMode = info["mode"]
+        if mode in ("remux", "remux_audio", "transcode"):
+            pb_mode = PlaybackMode(mode)
+        elif pb_mode in (PlaybackMode.UNKNOWN, PlaybackMode.DIRECT):
+            pb_mode = PlaybackMode.REMUX_AUDIO
+        if pb_mode is PlaybackMode.UNSUPPORTED:
+            pb_mode = PlaybackMode.TRANSCODE
+        if info["is_p2p"]:
+            try:
+                await _engine(request).target(source_id, timeout=settings.stream_metadata_timeout_s)
+            except MetadataTimeout as exc:
+                return JSONResponse({"detail": str(exc)}, status_code=503, headers={"Retry-After": "5"})
+            url = (
+                f"{settings.streamer_internal_url}/internal/raw/{source_id}"
+                f"?token={quote(internal_token(secret, source_id=source_id))}"
+            )
+        else:
+            url = info["plan"].url
+        cmd = build_ffmpeg_command(settings, url, pb_mode, start_s=start)
         return StreamingResponse(
             ffmpeg_stream(cmd), media_type="video/mp4",
-            headers={"Cache-Control": "no-store", "X-Playback-Mode": mode.value},
+            headers={"Cache-Control": "no-store", "X-Playback-Mode": pb_mode.value},
         )
 
     # Nota: las dependencias locales van en ``dependencies=[...]``; con anotaciones diferidas
@@ -470,7 +483,7 @@ def create_app(
                 task.add_done_callback(background.discard)
                 mode = guess_mode_from_container(info["container"])
                 if mode is PlaybackMode.UNKNOWN:
-                    mode = PlaybackMode.DIRECT
+                    mode = PlaybackMode.REMUX
             mime = MIME_BY_CONTAINER.get(info["container"] or "", "video/mp4")
             if mime in ("video/x-matroska",):
                 mime = "video/webm"
@@ -478,7 +491,17 @@ def create_app(
             stream_url = f"/stream/{source_id}?token={quoted}"
             status_url: str | None = f"/api/sources/{source_id}/status?token={quoted}"
         else:
-            mode_value, mime, stream_url, status_url = "external", plan.mime, plan.url, None
+            db_mode: PlaybackMode = info["mode"]
+            clean_path = plan.url.split("?", 1)[0].lower()
+            if db_mode in FFMPEG_MODES:
+                mode_value, mime = db_mode.value, "video/mp4"
+            elif db_mode is PlaybackMode.UNSUPPORTED or clean_path.endswith((".hevc", ".h265", ".avi", ".wmv", ".flv")):
+                mode_value, mime = "transcode", "video/mp4"
+            elif clean_path.endswith((".mkv", ".ts", ".m2ts", ".mov")):
+                mode_value, mime = "remux_audio", "video/mp4"
+            else:
+                mode_value, mime = "external", plan.mime
+            stream_url, status_url = plan.url, None
 
         def alternatives() -> list[dict[str, Any]]:
             with session_scope(factory) as session:
@@ -514,8 +537,9 @@ def create_app(
             "startAt": t,
             "alternatives": await asyncio.to_thread(alternatives),
             "subtitles": providers.local_subtitles.list_tracks(target),
-            # Subtítulos de add-ons: sólo películas. En capítulos, movie_id es la serie y daría pistas erróneas.
-            "movieId": None if target.is_episode else target.movie_id,
+            "movieId": target.movie_id,
+            "season": info.get("season_number"),
+            "episode": info.get("episode_number"),
         }
         nonce = csp_nonce() or "rascal"
         page = player_template.safe_substitute(

@@ -10,6 +10,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import re
+import shutil
 import logging
 from collections import deque
 from collections.abc import AsyncIterator
@@ -65,24 +67,51 @@ def parse_ffprobe(payload: dict) -> MediaProbe:
     )
 
 
+_FFMPEG_DUR_RE = re.compile(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)")
+_FFMPEG_INPUT_RE = re.compile(r"Input #0,\s*([,\s]+)")
+_FFMPEG_VIDEO_RE = re.compile(r"Stream #\d+:\d+[:]*: Video:\s*([a-zA-Z0-9_]+)(?:\s*\([)]*\))?,\s*([a-zA-Z0-9_]+)(?:\([)]*\))?,\s*(\d+)x(\d+)")
+_FFMPEG_AUDIO_RE = re.compile(r"Stream #\d+:\d+[:]*: Audio:\s*([a-zA-Z0-9_]+)")
+
+def _parse_ffmpeg_stderr(stderr_text: str) -> MediaProbe:
+    fmt_m = _FFMPEG_INPUT_RE.search(stderr_text)
+    dur_m = _FFMPEG_DUR_RE.search(stderr_text)
+    vid_m = _FFMPEG_VIDEO_RE.search(stderr_text)
+    aud_m = _FFMPEG_AUDIO_RE.search(stderr_text)
+    duration_s = None
+    if dur_m:
+        h, m, s = dur_m.groups()
+        duration_s = int(h) * 3600 + int(m) * 60 + float(s)
+    return MediaProbe(format_name=fmt_m.group(1) if fmt_m else None, video_codec=vid_m.group(1).lower() if vid_m else None, audio_codec=aud_m.group(1).lower() if aud_m else None, pix_fmt=vid_m.group(2).lower() if vid_m else None, width=int(vid_m.group(3)) if vid_m else None, height=int(vid_m.group(4)) if vid_m else None, duration_s=duration_s)
+
 async def ffprobe(url: str, settings: Settings, *, timeout: float = 180.0) -> MediaProbe:
-    cmd = [
-        settings.ffprobe_path, "-v", "error", "-rw_timeout", str(int(settings.stream_piece_timeout_s * 1e6)),
-        "-print_format", "json", "-show_format", "-show_streams", url,
-    ]
-    proc = await asyncio.create_subprocess_exec(
-        *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
-    )
+    ffprobe_bin = shutil.which(settings.ffprobe_path)
+    if ffprobe_bin:
+        cmd = [ffprobe_bin, "-v", "error", "-rw_timeout", str(int(settings.stream_piece_timeout_s * 1e6)), "-print_format", "json", "-show_format", "-show_streams", url]
+        proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        try:
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout)
+        except TimeoutError:
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
+            await proc.wait()
+            raise
+        if proc.returncode != 0:
+            raise RuntimeError(f"ffprobe falló: {stderr.decode(errors='replace').strip()[-500:]}")
+        return parse_ffprobe(json.loads(stdout or b"{}"))
+    cmd = [settings.ffmpeg_path, "-hide_banner", "-nostdin", "-rw_timeout", str(int(settings.stream_piece_timeout_s * 1e6)), "-i", url]
+    proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
     try:
-        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout)
+        _, stderr = await asyncio.wait_for(proc.communicate(), timeout)
     except TimeoutError:
         with contextlib.suppress(ProcessLookupError):
             proc.kill()
         await proc.wait()
         raise
-    if proc.returncode != 0:
-        raise RuntimeError(f"ffprobe falló: {stderr.decode(errors='replace').strip()[-500:]}")
-    return parse_ffprobe(json.loads(stdout or b"{}"))
+    err_txt = stderr.decode(errors='replace')
+    probe = _parse_ffmpeg_stderr(err_txt)
+    if not probe.video_codec and not probe.format_name:
+        raise RuntimeError(f"ffmpeg probe falló: {err_txt.strip()[-500:]}")
+    return probe
 
 
 def build_ffmpeg_command(settings: Settings, input_url: str, mode: PlaybackMode, *, start_s: float = 0.0) -> list[str]:
@@ -93,7 +122,14 @@ def build_ffmpeg_command(settings: Settings, input_url: str, mode: PlaybackMode,
     ]
     if start_s > 0:
         cmd += ["-ss", f"{start_s:.3f}"]  # antes de -i: seek por índice (usa Cues/moov)
-    cmd += ["-i", input_url, "-map", "0:v:0", "-map", "0:a:0?", "-sn", "-dn"]
+    if input_url.startswith(("http://", "https://")) and "127.0.0.1" not in input_url and "localhost" not in input_url:
+        cmd += [
+            "-user_agent",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        ]
+        if not input_url.lower().split("?", 1)[0].endswith(".m3u8"):
+            cmd += ["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5"]
+    cmd += ["-extension_picky", "0", "-i", input_url, "-map", "0:v:0", "-map", "0:a:0?", "-sn", "-dn"]
     if mode is PlaybackMode.REMUX:
         cmd += ["-c:v", "copy", "-c:a", "copy"]
     elif mode is PlaybackMode.REMUX_AUDIO:

@@ -99,7 +99,7 @@ class Settings(BaseSettings):
 
     ffmpeg_path: str = "ffmpeg"
     ffprobe_path: str = "ffprobe"
-    allow_full_transcode: bool = False
+    allow_full_transcode: bool = True
     max_torrent_file_bytes: int = 10 * 1024 * 1024
 
     # ── Rutas derivadas ──────────────────────────────────────────────────────
